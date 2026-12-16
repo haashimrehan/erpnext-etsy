@@ -7,3 +7,5 @@ etsy.etsy.patches.v1_0.tag_etsy_scheduled_jobs
 # Patches added in this section will be executed after doctypes are migrated
 execute:from etsy.install import after_install;after_install()
 execute:from etsy.install import after_install;after_install() # 2026-09-17 Journal Entry custom fields for Etsy fees
+execute:from etsy.install import after_install;after_install() # 2026-12-16 Journal Entry fee window fields
+etsy.etsy.patches.v1_0.move_fee_job_hour

@@ -456,15 +456,47 @@ def synchronise_listings():
 			frappe.log_error(f"Etsy: Failed to sync listings for shop {shop.name}")
 
 
+# The monthly fee job books every finished month among the last few that has no fee Journal Entry,
+# so a run that failed or was skipped (e.g. a worker restart) is caught up the next month.
+FEE_CATCH_UP_MONTHS = 3
+
+
+def fee_catch_up_months(on_date=None, months: int = FEE_CATCH_UP_MONTHS) -> list[tuple[int, int]]:
+	"""The ``months`` finished months before ``on_date``, oldest first."""
+	result = []
+	first_day = frappe.utils.get_first_day(on_date or frappe.utils.today())
+	for _ in range(months):
+		last_day = frappe.utils.add_days(first_day, -1)
+		result.append((last_day.year, last_day.month))
+		first_day = frappe.utils.get_first_day(last_day)
+	return result[::-1]
+
+
+def log_shop_not_connected(shop, job: str):
+	"""A shop that is set up to book but not connected would otherwise be skipped without a trace."""
+	from .etsy.doctype.etsy_shop.etsy_shop import log_once
+
+	log_once(
+		f"Etsy: {job} skipped, shop {shop.name} is not connected",
+		f"The scheduled Etsy {job} job skipped Etsy Shop {shop.name} because its status is "
+		f"'{shop.status}', not 'Connected'. Reconnect the shop, then book the missed period with "
+		"Create > Etsy Fees & Payouts.",
+	)
+
+
 def synchronise_fees(year: int | None = None, month: int | None = None):
 	"""
-	This function will be executed monthly by the Scheduler to book the Etsy ledger of the previous
-	month: the fee Journal Entry for every connected shop with a fee expense account, and the
-	payout Journal Entries for shops with a payout account (from the same ledger download).
+	This function will be executed monthly by the Scheduler to book the Etsy ledger: the fee Journal
+	Entry for every connected shop with a fee expense account, and the payout Journal Entries for
+	shops with a payout account (from the same ledger download, previous month only).
+
+	Without ``year`` / ``month`` every finished month among the last ``FEE_CATCH_UP_MONTHS`` that has
+	no fee Journal Entry yet is booked (catch-up after a missed run). Months a shop books per payout
+	(on or after its 'Book fees per payout from' date) are left to the daily payout job. A finished
+	month that still has no fee Journal Entry is reported in the Error Log.
 	"""
-	if not (year and month):
-		last_month = frappe.utils.add_days(frappe.utils.get_first_day(frappe.utils.today()), -1)
-		year, month = last_month.year, last_month.month
+	months = [(int(year), int(month))] if year and month else fee_catch_up_months()
+	last_month = months[-1]
 
 	shop_list = frappe.get_all(
 		"Etsy Shop", fields=["name", "status", "fees_expense_account", "payout_account"]
@@ -473,15 +505,33 @@ def synchronise_fees(year: int | None = None, month: int | None = None):
 	for shop in shop_list:
 		fees = bool(shop.fees_expense_account)
 		payouts = bool(shop.payout_account)
-		if shop.status != "Connected" or not (fees or payouts):
+		if not (fees or payouts):
+			continue
+		if shop.status != "Connected":
+			log_shop_not_connected(shop, "fee")
 			continue
 		try:
 			etsy_shop: EtsyShop = frappe.get_doc("Etsy Shop", shop.name)
-			etsy_shop.book_ledger_month(year, month, fees=fees, payouts=payouts)
-			frappe.db.commit()
 		except Exception:
-			frappe.db.rollback()
-			frappe.log_error(f"Etsy: Failed to book ledger {year}-{month:02d} for shop {shop.name}")
+			frappe.log_error(f"Etsy: Failed to load shop {shop.name} for the fee job")
+			continue
+		for y, m in months:
+			book_fees = fees and not etsy_shop.books_month_per_payout(y, m)
+			# payouts: the previous month only, as before; per payout shops book them daily
+			book_payouts = payouts and (y, m) == last_month and not etsy_shop.books_fees_per_payout
+			if book_fees and not book_payouts and etsy_shop.get_fee_journal_entry(shop.name, y, m):
+				continue  # already booked: no download needed
+			if not (book_fees or book_payouts):
+				continue
+			try:
+				result = etsy_shop.book_ledger_month(y, m, fees=book_fees, payouts=book_payouts)
+				frappe.db.commit()
+				if book_fees:
+					etsy_shop.check_fee_month(y, m, result["ledger_entries"], result["fee_journal_entry"])
+					frappe.db.commit()
+			except Exception:
+				frappe.db.rollback()
+				frappe.log_error(f"Etsy: Failed to book ledger {y}-{m:02d} for shop {shop.name}")
 
 
 # Must be at least the largest payout sync interval (30 days) so a missed run leaves no gap.
@@ -489,13 +539,23 @@ def synchronise_fees(year: int | None = None, month: int | None = None):
 # EtsyShop.fetch_ledger_entries splits it into legal windows.
 PAYOUT_LOOKBACK_DAYS = 35
 
+# A card charge still without a matching bank transaction this many days after the bank match
+# window is reported once in the Error Log.
+BILL_UNMATCHED_GRACE_DAYS = 2
+
 
 def synchronise_payouts():
 	"""
 	This function will be regularly executed by the Scheduler to book new Etsy payouts (deposits)
 	and card bill payments of the last weeks as Bank Entries for every connected shop with a payout
 	or bill payment account, and to reconcile them with the imported bank transactions.
+
+	Shops that book fees per payout get their payouts and fees from ``book_fees_per_payout`` (one
+	entry per payout with the fees since the previous one); only payouts before the booked fee
+	window (``covered_to``) are still booked on their own.
 	"""
+	from .etsy.doctype.etsy_shop.etsy_shop import ledger_date, ledger_time, log_once
+
 	to_date = frappe.utils.today()
 	from_date = frappe.utils.add_days(to_date, -PAYOUT_LOOKBACK_DAYS)
 
@@ -504,14 +564,43 @@ def synchronise_payouts():
 	)
 
 	for shop in shop_list:
-		if shop.status != "Connected" or not (shop.payout_account or shop.bill_payment_account):
+		if not (shop.payout_account or shop.bill_payment_account):
+			continue
+		if shop.status != "Connected":
+			log_shop_not_connected(shop, "payout")
 			continue
 		try:
 			etsy_shop: EtsyShop = frappe.get_doc("Etsy Shop", shop.name)
 			entries = etsy_shop.fetch_ledger_entries(from_date, to_date)
-			if shop.payout_account:
+			if shop.payout_account and etsy_shop.books_fees_per_payout:
+				try:
+					covered_to = etsy_shop.get_fee_covered_to()
+					reuse = covered_to and frappe.utils.getdate(covered_to) >= frappe.utils.getdate(from_date)
+					etsy_shop.book_fees_per_payout(ledger_entries=entries if reuse else None, commit=True)
+					frappe.db.commit()
+				except Exception:
+					frappe.db.rollback()
+					frappe.log_error(f"Etsy: Failed to book fees per payout for shop {shop.name}")
+				# payouts before the per payout window (their fees are in a monthly entry)
+				covered_to = etsy_shop.get_fee_covered_to()
+				if covered_to:
+					etsy_shop.create_payout_journal_entries(
+						[e for e in entries if ledger_time(e) <= covered_to]
+					)
+			elif shop.payout_account:
 				etsy_shop.create_payout_journal_entries(entries)
-			etsy_shop.create_bill_payment_journal_entries(entries)
+			bills = etsy_shop.create_bill_payment_journal_entries(entries)
+			stale_before = frappe.utils.getdate(
+				frappe.utils.add_days(to_date, -(etsy_shop.bank_match_window + BILL_UNMATCHED_GRACE_DAYS))
+			)
+			for entry, reason in bills["unmatched_entries"]:
+				if ledger_date(entry) < stale_before:
+					log_once(
+						f"Etsy: card charge not booked, ledger entry {entry.entry_id} ({shop.name})",
+						f"{reason}\nEtsy charged the card on file, but no matching card transaction was "
+						"found, so the charge is not booked. Check that the card's bank feed is imported "
+						"and the 'Bank match description' fits the card line, or book it by hand.",
+					)
 			# a bank feed often arrives days after the Etsy entry: look back a little further
 			etsy_shop.reconcile_bank_transactions(
 				frappe.utils.add_days(from_date, -etsy_shop.bank_match_window), to_date

@@ -695,6 +695,52 @@ class TestFeeJournalEntry(FrappeTestCase):
 		self.assertEqual(again["fee_journal_entry"], result["fee_journal_entry"])
 		self.assertEqual(again["payout_journal_entries"], [])
 
+	def test_fees_per_payout(self):
+		"""Per Payout: the fees before a payout ride on its Bank Entry, later ones close at month end."""
+		first_day = frappe.utils.get_first_day(frappe.utils.add_months(today(), -1))
+		self.shop.fee_booking = "Per Payout"
+		self.shop.fee_booking_from = first_day
+		self.shop.save(ignore_permissions=True)
+
+		def at(day):
+			return datetime.datetime.combine(frappe.utils.add_days(first_day, day - 1), datetime.time(12, 0))
+
+		entries = [
+			ledger(11119, "Payment", ledger_type="payment_gross", currency=self.currency, created=at(2)),
+			ledger(-723, "Transaction fee", ledger_type="transaction", currency=self.currency, created=at(3)),
+			ledger(-9000, "Deposit", ledger_type="disburse2", currency=self.currency, created=at(5)),
+			ledger(-2605, "Etsy Ads", ledger_type="prolist", currency=self.currency, created=at(6)),
+		]
+		result = self.shop.book_fees_per_payout(ledger_entries=entries)
+		self.assertEqual(len(result["payout_journal_entries"]), 1)
+		self.assertEqual(len(result["fee_journal_entries"]), 1)  # the ads, closed at the month end
+
+		payout = frappe.get_doc("Journal Entry", result["payout_journal_entries"][0])
+		rows = {}
+		for row in payout.accounts:
+			debit, credit = rows.get(row.account, (0, 0))
+			rows[row.account] = (flt(debit + row.debit, 2), flt(credit + row.credit, 2))
+		self.assertAlmostEqual(rows[self.payout_account][0], 90.0)
+		self.assertAlmostEqual(rows[self.fees_account][0], 7.23)
+		self.assertAlmostEqual(rows[self.bank_account][1], 97.23)
+		self.assertEqual(payout.etsy_ledger_entry_id, str(entries[2].entry_id))
+
+		month_end = frappe.get_doc("Journal Entry", result["fee_journal_entries"][0])
+		self.assertEqual(str(month_end.posting_date), str(get_last_day(first_day)))
+
+		# idempotent: everything up to the month end is covered now
+		again = self.shop.book_fees_per_payout(ledger_entries=entries)
+		self.assertEqual(again["payout_journal_entries"] + again["fee_journal_entries"], [])
+
+		# and a monthly fee entry for that month is refused
+		self.assertRaises(
+			frappe.ValidationError,
+			self.shop.create_fee_journal_entry,
+			first_day.year,
+			first_day.month,
+			ledger_entries=entries,
+		)
+
 	def test_missing_payout_account(self):
 		self.shop.payout_account = None
 		entry = ledger(-9000, "Deposit", ledger_type="deposit", currency=self.currency)

@@ -77,6 +77,26 @@ etsy_custom_fields = {
 			"depends_on": "etsy_shop",
 			"description": "Etsy payment account ledger entry (payout) booked by this Journal Entry.",
 		},
+		{
+			"fieldname": "etsy_fee_from",
+			"label": "Etsy Fees After",
+			"fieldtype": "Datetime",
+			"insert_after": "etsy_ledger_entry_id",
+			"read_only": 1,
+			"no_copy": 1,
+			"depends_on": "etsy_shop",
+			"description": "Start (exclusive) of the Etsy ledger window whose fees this Journal Entry books.",
+		},
+		{
+			"fieldname": "etsy_fee_to",
+			"label": "Etsy Fees Up To",
+			"fieldtype": "Datetime",
+			"insert_after": "etsy_fee_from",
+			"read_only": 1,
+			"no_copy": 1,
+			"depends_on": "etsy_shop",
+			"description": "End (inclusive) of the Etsy ledger window whose fees this Journal Entry books.",
+		},
 	],
 	"Item": [
 		{

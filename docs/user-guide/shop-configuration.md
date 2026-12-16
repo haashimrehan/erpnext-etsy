@@ -109,6 +109,8 @@ Configure how ERPNext handles data from this Etsy shop.
 | **Tax on Seller Fees Account** | Link | No | VAT / tax on fees. Empty: booked to the expense account of the related fee. |
 | **Cost Center for fees** | Link | No | Defaults to the company's default Cost Center. |
 | **Submit Journal Entry automatically** | Check | No | Unchecked: Journal Entry stays in draft for review. |
+| **Fee Booking** | Select | No | `Monthly` (default): one fee Journal Entry per month. `Per Payout`: fees are booked with each payout, card bill payment or month end. |
+| **Book fees per payout from** | Date | With Per Payout | First day of the first month booked per payout. |
 | **Payout Account** | Link | No | Bank account receiving Etsy payouts (e.g. Wise USD). Enables one Bank Entry per payout from the Bank Account to this account. |
 | **Submit Payout Journal Entries automatically** | Check | No | Unchecked: payout entries stay in draft. |
 

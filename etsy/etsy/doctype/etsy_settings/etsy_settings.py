@@ -5,8 +5,13 @@ RECEIPTS_SCHEDULED_JOB_TYPE_METHOD = "etsy.api.synchronise_receipts"
 LISTINGS_SCHEDULED_JOB_TYPE_METHOD = "etsy.api.synchronise_listings"
 FEES_SCHEDULED_JOB_TYPE_METHOD = "etsy.api.synchronise_fees"
 PAYOUTS_SCHEDULED_JOB_TYPE_METHOD = "etsy.api.synchronise_payouts"
-FEES_JOB_HOUR = 3  # hour of the day at which the monthly fee Journal Entry job runs
+# Both jobs stay clear of 03:00, when a nightly ERPNext deploy can restart the workers.
+FEES_JOB_HOUR = 5  # hour of the day at which the monthly fee Journal Entry job runs
 PAYOUTS_JOB_HOUR = 4  # hour of the day at which the payout Journal Entry job runs
+
+
+def fee_job_cron(fee_day: int) -> str:
+	return f"0 {FEES_JOB_HOUR} {max(1, fee_day)} * *"  # runs monthly on day X
 
 # (link field on Etsy Settings, method the job runs)
 JOBS = (
@@ -67,7 +72,7 @@ class EtsySettings(Document):
 		self.configure_job(
 			"fee_scheduler_link",
 			FEES_SCHEDULED_JOB_TYPE_METHOD,
-			f"0 {FEES_JOB_HOUR} {max(1, fee_day)} * *",  # runs monthly on day X
+			fee_job_cron(fee_day),
 			fee_day,
 		)
 

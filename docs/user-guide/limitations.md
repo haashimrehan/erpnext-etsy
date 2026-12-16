@@ -31,7 +31,7 @@ Current limitations of the Etsy Integration.
 ## Fees
 
 - Fee entries are classified by their Etsy ledger type; unknown fee types are booked to the "Other" (or "Fees") category
-- Fees are booked once per month, not per order
+- Fees are booked per month or per payout (Etsy Shop > Fee Booking), not per order
 
 ## Multiple Currencies
 

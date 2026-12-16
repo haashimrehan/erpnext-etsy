@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 from urllib.parse import quote_plus, unquote_plus, urlencode, urljoin
+from zoneinfo import ZoneInfo
 
 import erpnext
 import frappe
@@ -48,19 +49,32 @@ from etsy.fees import (
 	CATEGORY_MARKETING,
 	CATEGORY_OTHER,
 	CATEGORY_SHIPPING,
+	SETTLEMENT_BILL_PAYMENT,
+	SETTLEMENT_MONTH_END,
+	SETTLEMENT_PAYOUT,
 	BankLine,
 	FeeBucket,
+	FeeSettlement,
 	LedgerRow,
 	aggregate_fees,
 	build_journal_rows,
+	classify_ledger_entry,
+	count_by_ledger_type,
+	fee_coverage_start,
 	format_breakdown,
+	format_settlement_remark,
 	is_bill_payment,
 	is_payout,
 	is_refund_charge,
 	ledger_amount,
+	ledger_request_bounds,
+	local_time,
 	match_bank_transaction,
 	missing_refund_credit,
+	plan_fee_settlements,
 	refund_shares,
+	return_posting_timestamp,
+	to_naive,
 )
 from etsy.price_list import PriceListOption, pick_price_list
 
@@ -114,12 +128,43 @@ def months_between(from_date, to_date) -> list[tuple[int, int]]:
 	return months
 
 
+def site_timezone() -> ZoneInfo:
+	"""The System Settings time zone: the calendar the books (and the fee months) follow."""
+	return ZoneInfo(get_system_timezone())
+
+
+def ledger_time(entry: LedgerEntry) -> datetime.datetime:
+	"""
+	When a ledger entry happened, as a naive datetime on the site's clock.
+
+	``LedgerEntry.created_timestamp`` is naive in the server process time zone (UTC in the Frappe
+	container), not the site time zone, so taking its date directly puts an evening entry in Toronto
+	on the next day, and a month's last evening in the next month.
+	"""
+	return local_time(entry.created_timestamp, site_timezone())
+
+
+def ledger_date(entry: LedgerEntry) -> datetime.date:
+	return ledger_time(entry).date()
+
+
 def month_is_finished(year: int, month: int, on_date=None) -> bool:
 	"""
 	True once the whole month lies in the past. A fee Journal Entry is one per month and never
 	revisited, so booking a month that is still running would leave its remaining fees out for good.
 	"""
 	return getdate(get_last_day(f"{cint(year):04d}-{cint(month):02d}-01")) < getdate(on_date or today())
+
+
+def log_once(title: str, message: str) -> bool:
+	"""
+	Add an Error Log unless one with the same title is still there, so a daily job reports a lasting
+	problem once instead of every day. Returns True when it logged.
+	"""
+	if frappe.db.exists("Error Log", {"method": title}):
+		return False
+	frappe.log_error(title=title, message=message)
+	return True
 
 
 def order_cost_center(transactions, physical: str | None, digital: str | None) -> str | None:
@@ -163,6 +208,7 @@ class EtsyShop(Document):
 				indicator="orange",
 				alert=True,
 			)
+		self.validate_fee_booking()
 		for field in ("payout_account", "bill_payment_account"):
 			account = self.get(field)
 			if account and self.auto_reconcile and not self.get_bank_account_for(account):
@@ -380,6 +426,7 @@ class EtsyShop(Document):
 			self.validate_fee_settings()
 		if payouts:
 			self.validate_payout_settings()
+		self.validate_fee_booking()
 
 		months = months_between(from_date, to_date or from_date)
 		if len(months) > MAX_BACKFILL_MONTHS:
@@ -983,6 +1030,33 @@ class EtsyShop(Document):
 		if not self.bank_account:
 			frappe.throw(_("Please set the 'Bank Account' of Etsy Shop {0}.").format(self.name))
 
+	@property
+	def books_fees_per_payout(self) -> bool:
+		return self.fee_booking == "Per Payout"
+
+	def validate_fee_booking(self):
+		"""Per Payout needs a start date on the first of a month, and both fee and payout accounts."""
+		if not self.books_fees_per_payout:
+			return
+		if not self.fee_booking_from:
+			frappe.throw(_("Please set 'Book fees per payout from' when Fee Booking is 'Per Payout'."))
+		start = getdate(self.fee_booking_from)
+		if start.day != 1:
+			# the month before it is booked by one monthly Journal Entry that covers the whole month
+			frappe.throw(_("'Book fees per payout from' must be the first day of a month."))
+		if not (self.fees_expense_account and self.payout_account):
+			frappe.throw(
+				_("Booking fees per payout needs both the 'Etsy Fees Expense Account' and the 'Payout Account'.")
+			)
+
+	def books_month_per_payout(self, year: int, month: int) -> bool:
+		"""True when the fees of this month are booked per payout instead of by a monthly entry."""
+		return bool(
+			self.books_fees_per_payout
+			and self.fee_booking_from
+			and getdate(get_last_day(f"{self.fee_period(year, month)}-01")) >= getdate(self.fee_booking_from)
+		)
+
 	def validate_payout_settings(self):
 		if not self.payout_account:
 			frappe.throw(
@@ -1032,6 +1106,24 @@ class EtsyShop(Document):
 			"name",
 		)
 
+	def get_fee_window_journal_entry(self, year: int, month: int) -> str | None:
+		"""A per payout Journal Entry (draft or submitted) whose fee window overlaps this month."""
+		first_day = getdate(f"{self.fee_period(year, month)}-01")
+		start = datetime.datetime.combine(first_day, datetime.time.min)
+		end = datetime.datetime.combine(getdate(get_last_day(first_day)), datetime.time(23, 59, 59))
+		# the window is (etsy_fee_from, etsy_fee_to]: it overlaps the month when it ends at or after
+		# the month's first second and starts before its last second
+		return frappe.db.get_value(
+			"Journal Entry",
+			{
+				"etsy_shop": self.name,
+				"docstatus": ("<", 2),
+				"etsy_fee_to": (">=", start),
+				"etsy_fee_from": ("<", end),
+			},
+			"name",
+		)
+
 	def fetch_ledger_entries(self, from_date, to_date, etsy_api: EtsyAPI | None = None) -> list[LedgerEntry]:
 		"""
 		Download all payment account ledger entries between two dates (inclusive).
@@ -1056,17 +1148,18 @@ class EtsyShop(Document):
 
 	def fetch_ledger_window(self, api: EtsyAPI, from_date, to_date) -> list[LedgerEntry]:
 		"""Download one window of at most 31 days. See ``fetch_ledger_entries``."""
+		# Midnight on the site's clock. A naive datetime's .timestamp() would use the server process
+		# time zone (UTC in the Frappe container) and shift every month by the UTC offset.
+		min_created, max_created = ledger_request_bounds(
+			getdate(from_date), getdate(to_date), site_timezone()
+		)
 		return list(
 			fetch_all(
 				lambda o: api.getShopPaymentAccountLedgerEntries(
 					QP_getShopPaymentAccountLedgerEntries(
 						shop_id=self.shop_id,
-						min_created=int(
-							frappe.utils.get_datetime(f"{getdate(from_date)} 00:00:00").timestamp()
-						),
-						max_created=int(
-							frappe.utils.get_datetime(f"{getdate(to_date)} 23:59:59").timestamp()
-						),
+						min_created=min_created,
+						max_created=max_created,
 						limit=100,
 						offset=o,
 					)
@@ -1086,10 +1179,15 @@ class EtsyShop(Document):
 		payouts: bool = True,
 		etsy_api: EtsyAPI | None = None,
 		ledger_entries: list[LedgerEntry] | None = None,
+		payouts_until: datetime.datetime | None = None,
 	) -> dict:
 		"""
 		Book the Etsy ledger of one month: the fee Journal Entry, one Journal Entry per payout and one
 		per card bill payment, then reconcile them against the bank transactions.
+
+		``payouts_until`` (site clock) books only the payouts up to that moment on their own: later ones
+		belong to the per payout path, which books them together with their fees. Card bill payments,
+		refunds and reconciliation are not affected.
 		"""
 		result = {
 			"fee_journal_entry": None,
@@ -1100,6 +1198,8 @@ class EtsyShop(Document):
 			"closed_sales_orders": [],
 			"reconciled": [],
 			"unmatched": [],
+			"unmatched_entries": [],
+			"ledger_entries": [],
 		}
 		if not (fees or payouts):
 			return result
@@ -1107,14 +1207,20 @@ class EtsyShop(Document):
 		entries = (
 			ledger_entries if ledger_entries is not None else self.fetch_ledger_month(year, month, etsy_api)
 		)
+		result["ledger_entries"] = entries
 
 		if fees:
 			result["fee_journal_entry"] = self.create_fee_journal_entry(year, month, ledger_entries=entries)
 		if payouts:
-			result["payout_journal_entries"] = self.create_payout_journal_entries(entries)
+			result["payout_journal_entries"] = self.create_payout_journal_entries(
+				entries
+				if payouts_until is None
+				else [e for e in entries if ledger_time(e) <= payouts_until]
+			)
 			bills = self.create_bill_payment_journal_entries(entries)
 			result["bill_payment_journal_entries"] = bills["created"]
 			result["unmatched"].extend(bills["unmatched"])
+			result["unmatched_entries"].extend(bills["unmatched_entries"])
 			first_day = get_first_day(f"{self.fee_period(year, month)}-01")
 			if ledger_entries is None:
 				# buyer refunds come from the receipts, not the ledger: only on a live run
@@ -1156,6 +1262,13 @@ class EtsyShop(Document):
 			return existing
 		if not month_is_finished(year, month):
 			return None
+		if overlap := self.get_fee_window_journal_entry(year, month):
+			frappe.throw(
+				_(
+					"The Etsy fees of {0} are already (partly) booked per payout in {1}. A monthly fee "
+					"Journal Entry would book them twice."
+				).format(self.fee_period(year, month), get_link_to_form("Journal Entry", overlap))
+			)
 
 		entries = (
 			ledger_entries if ledger_entries is not None else self.fetch_ledger_month(year, month, etsy_api)
@@ -1177,10 +1290,7 @@ class EtsyShop(Document):
 		journal_entry.etsy_fee_period = period
 		journal_entry.user_remark = self.get_fee_remark(period, buckets, ledger_currency)
 
-		rows = [
-			LedgerRow(self.get_fee_account(bucket), -bucket.total, format_breakdown(bucket, ledger_currency))
-			for bucket in buckets
-		]
+		rows = self.fee_ledger_rows(buckets, ledger_currency)
 		rows.append(
 			LedgerRow(
 				self.bank_account,
@@ -1196,6 +1306,13 @@ class EtsyShop(Document):
 			journal_entry.submit()
 
 		return journal_entry.name
+
+	def fee_ledger_rows(self, buckets: list[FeeBucket], ledger_currency: str) -> list[LedgerRow]:
+		"""One debit row per fee bucket (a fee credit makes it a credit row)."""
+		return [
+			LedgerRow(self.get_fee_account(bucket), -bucket.total, format_breakdown(bucket, ledger_currency))
+			for bucket in buckets
+		]
 
 	def get_fee_remark(self, period: str, buckets: list[FeeBucket], currency: str) -> str:
 		lines = [f"Etsy fees for {period} ({self.name})"]
@@ -1219,10 +1336,17 @@ class EtsyShop(Document):
 			created.append(self.create_payout_journal_entry(entry))
 		return created
 
-	def create_payout_journal_entry(self, entry: LedgerEntry) -> str:
+	def create_payout_journal_entry(self, entry: LedgerEntry, fees: FeeSettlement | None = None) -> str:
+		"""
+		One Bank Entry for a payout: Dr Payout Account / Cr Bank Account (Etsy clearing).
+
+		With ``fees`` (the per payout path) the fees of the payout's ledger window are booked in the
+		same entry: Dr each fee account, and the clearing row grows by the fees, so the clearing
+		account moves by payout + fees, which is what left the Etsy balance.
+		"""
 		amount = ledger_amount(entry)  # negative = money left the Etsy balance
 		ledger_currency = (entry.currency or erpnext.get_company_currency(self.company)).upper()
-		posting_date = getdate(entry.created_timestamp)
+		posting_date = ledger_date(entry)
 		description = (entry.description or "Payout").strip()
 
 		journal_entry: Document = frappe.new_doc("Journal Entry")
@@ -1236,10 +1360,19 @@ class EtsyShop(Document):
 		journal_entry.etsy_ledger_entry_id = cstr(entry.entry_id)
 		journal_entry.user_remark = f"Etsy {description} of {abs(amount):.2f} {ledger_currency} ({self.name}), ledger entry {entry.entry_id}"
 
-		rows = [
-			LedgerRow(self.payout_account, -amount, f"Etsy {description} {entry.entry_id}"),
-			LedgerRow(self.bank_account, amount, f"Etsy {description} {entry.entry_id}"),
-		]
+		rows = [LedgerRow(self.payout_account, -amount, f"Etsy {description} {entry.entry_id}")]
+		clearing = amount
+		if fees is not None:
+			journal_entry.title = f"Etsy payout {posting_date} - {self.name}"
+			journal_entry.etsy_fee_from = fees.window_from
+			journal_entry.etsy_fee_to = fees.window_to
+			journal_entry.user_remark = format_settlement_remark(
+				fees, ledger_currency, f"{journal_entry.title}, ledger entry {entry.entry_id}"
+			)
+			fee_rows = self.fee_ledger_rows(fees.buckets, ledger_currency)
+			rows.extend(fee_rows)
+			clearing = flt(amount - sum(row.amount for row in fee_rows), 2)
+		rows.append(LedgerRow(self.bank_account, clearing, f"Etsy {description} {entry.entry_id}"))
 		self.append_ledger_rows(journal_entry, rows, ledger_currency, posting_date)
 
 		journal_entry.flags.ignore_permissions = True
@@ -1248,6 +1381,190 @@ class EtsyShop(Document):
 			journal_entry.submit()
 
 		return journal_entry.name
+
+	### Fees per payout ###
+
+	def get_fee_covered_to(self) -> datetime.datetime | None:
+		"""
+		End (inclusive, site clock) of the part of the ledger whose fees are booked: the latest of the
+		per payout windows (``etsy_fee_to``), the months with a monthly fee Journal Entry and the day
+		before ``fee_booking_from``. Cancelled Journal Entries do not count. See ``fee_coverage_start``.
+		"""
+		filters = {"etsy_shop": self.name, "docstatus": ("<", 2)}
+		window_ends = frappe.get_all(
+			"Journal Entry",
+			filters={**filters, "etsy_fee_to": ("is", "set")},
+			pluck="etsy_fee_to",
+			order_by="etsy_fee_to desc",
+			limit=1,
+		)
+		periods = frappe.get_all(
+			"Journal Entry", filters={**filters, "etsy_fee_period": ("is", "set")}, pluck="etsy_fee_period"
+		)
+		return fee_coverage_start(
+			window_ends, periods, self.fee_booking_from if self.books_fees_per_payout else None
+		)
+
+	def book_fees_per_payout(
+		self,
+		etsy_api: EtsyAPI | None = None,
+		ledger_entries: list[LedgerEntry] | None = None,
+		now=None,
+		commit: bool = False,
+	) -> dict:
+		"""
+		Book the Etsy fees per payout, from the end of what is already booked up to now.
+
+		The ledger after ``covered_to`` is split by ``plan_fee_settlements`` into windows that each end
+		at a payout, a card bill payment or a month end, and each window becomes one Journal Entry:
+
+		- payout not booked yet: one Bank Entry, Dr Payout Account + Dr each fee account /
+		  Cr Bank Account (clearing) by payout + fees;
+		- payout already booked (e.g. before this option was switched on): a fee Journal Entry
+		  Dr fee accounts / Cr clearing, dated the payout, naming the payout's Journal Entry;
+		- card bill payment: the same fee Journal Entry, dated the card charge (the card side is still
+		  booked by ``create_bill_payment_journal_entries`` once the bank feed has the charge);
+		- month end: the same fee Journal Entry, dated the last day of the month.
+
+		Every Journal Entry records its window in ``etsy_fee_from`` (exclusive) and ``etsy_fee_to``
+		(inclusive), and ``covered_to`` is derived from them on the next run.
+
+		Invariant (no gap, no double booking): a fee entry is booked only when it is created after
+		``covered_to``, and the windows are contiguous from ``covered_to`` in ledger order. The windows
+		are booked oldest first and the first failure stops the run (the exception propagates), so a
+		later window is never booked while an earlier one is missing. A window that books nothing (an
+		already booked payout without fees) leaves ``covered_to`` where it was; the next run plans the
+		same, empty window again, which is harmless.
+
+		With ``commit`` every Journal Entry is committed on its own, so a failure keeps the earlier
+		ones. Fees after the last payout of the running month stay pending until the next payout,
+		card bill payment or the end of the month.
+		"""
+		if not self.books_fees_per_payout:
+			frappe.throw(_("Etsy Shop {0} does not book fees per payout.").format(self.name))
+		self.validate_fee_booking()
+		self.validate_fee_settings()
+		self.validate_payout_settings()
+
+		result = {"payout_journal_entries": [], "fee_journal_entries": [], "pending_fees": 0}
+		covered_to = self.get_fee_covered_to()
+		now = to_naive(now or now_datetime())
+		entries = (
+			ledger_entries
+			if ledger_entries is not None
+			else self.fetch_ledger_entries(covered_to.date(), now.date(), etsy_api)
+		)
+		ledger_currency = self.get_ledger_currency(entries)
+
+		plan = plan_fee_settlements(entries, covered_to, now, tz=site_timezone())
+		for settlement in plan:
+			name, kind = self.book_fee_settlement(settlement, ledger_currency)
+			if not name:
+				continue
+			result["payout_journal_entries" if kind == "payout" else "fee_journal_entries"].append(name)
+			if commit:
+				frappe.db.commit()
+
+		booked_to = plan[-1].window_to if plan else covered_to
+		result["pending_fees"] = sum(
+			1 for e in entries if ledger_time(e) > booked_to and classify_ledger_entry(e) is not None
+		)
+		return result
+
+	def book_fee_settlement(self, settlement: FeeSettlement, ledger_currency: str) -> tuple[str | None, str]:
+		"""Book one planned window. Returns ``(Journal Entry name or None, "payout" | "fees")``."""
+		entry = settlement.settlement
+		if settlement.kind == SETTLEMENT_PAYOUT:
+			payout_entry = self.get_payout_journal_entry(entry.entry_id)
+			if not payout_entry:
+				return self.create_payout_journal_entry(entry, fees=settlement), "payout"
+			posting_date = ledger_date(entry)
+			title = f"Etsy fees to payout {posting_date} - {self.name}"
+			heading = f"{title}, paid out by {payout_entry} (ledger entry {entry.entry_id})"
+		elif settlement.kind == SETTLEMENT_BILL_PAYMENT:
+			posting_date = ledger_date(entry)
+			title = f"Etsy fees billed to card {posting_date} - {self.name}"
+			heading = f"{title} (ledger entry {entry.entry_id})"
+		else:
+			posting_date = settlement.window_to.date()
+			title = f"Etsy fees {posting_date:%Y-%m} to month end - {self.name}"
+			heading = title
+		return (
+			self.create_settlement_fee_journal_entry(settlement, ledger_currency, posting_date, title, heading),
+			"fees",
+		)
+
+	def create_settlement_fee_journal_entry(
+		self, settlement: FeeSettlement, ledger_currency: str, posting_date, title: str, heading: str
+	) -> str | None:
+		"""Dr fee accounts / Cr Bank Account (clearing) for one window; ``None`` when it has no fees."""
+		buckets = settlement.buckets
+		if not buckets:
+			return None
+
+		journal_entry: Document = frappe.new_doc("Journal Entry")
+		journal_entry.voucher_type = "Journal Entry"
+		journal_entry.company = self.company
+		journal_entry.posting_date = posting_date
+		journal_entry.title = title
+		journal_entry.etsy_shop = self.name
+		journal_entry.etsy_fee_from = settlement.window_from
+		journal_entry.etsy_fee_to = settlement.window_to
+		journal_entry.user_remark = format_settlement_remark(settlement, ledger_currency, heading)
+
+		rows = self.fee_ledger_rows(buckets, ledger_currency)
+		rows.append(
+			LedgerRow(
+				self.bank_account,
+				flt(sum(bucket.total for bucket in buckets), 2),
+				_("Etsy fees deducted from payment account"),
+			)
+		)
+		self.append_ledger_rows(journal_entry, rows, ledger_currency, posting_date)
+
+		journal_entry.flags.ignore_permissions = True
+		journal_entry.insert(ignore_permissions=True)
+		if self.fee_journal_entry_submit:
+			journal_entry.submit()
+		return journal_entry.name
+
+	def check_fee_month(self, year: int, month: int, entries: list[LedgerEntry], fee_journal_entry) -> str | None:
+		"""
+		Make a finished month without a fee Journal Entry visible in the Error Log (monthly booking).
+		Returns the Error Log title, or ``None`` when nothing was wrong.
+		"""
+		if fee_journal_entry or not month_is_finished(year, month) or self.books_month_per_payout(year, month):
+			return None
+		period = self.fee_period(year, month)
+		first_day = getdate(f"{period}-01")
+		invoices = frappe.db.count(
+			"Sales Invoice",
+			{
+				"company": self.company,
+				"etsy_order_id": ("is", "set"),
+				"docstatus": 1,
+				"posting_date": ("between", (first_day, getdate(get_last_day(first_day)))),
+			},
+		)
+		fee_entries = sum(1 for e in entries if classify_ledger_entry(e) is not None)
+		if not entries:
+			title = f"Etsy: no ledger entries for {period} ({self.name})"
+		elif fee_entries:
+			title = f"Etsy: no fee entry booked for {period} ({self.name})"
+		else:
+			title = f"Etsy: no fees found in ledger for {period} ({self.name})"
+
+		low, high = ledger_request_bounds(first_day, getdate(get_last_day(first_day)), site_timezone())
+		lines = [
+			f"Etsy Shop {self.name}: no fee Journal Entry for {period}.",
+			f"Ledger entries downloaded: {len(entries)}, of which fee entries: {fee_entries}.",
+			f"Submitted Etsy Sales Invoices of {self.company} in {period}: {invoices}.",
+			f"Ledger request window (epoch seconds): {low} to {high} ({get_system_timezone()}).",
+			"Ledger entries by type:",
+		]
+		lines.extend(f"  {ledger_type}: {n}" for ledger_type, n in count_by_ledger_type(entries).items())
+		log_once(title, "\n".join(lines))
+		return title
 
 	### Card bill payments & bank reconciliation ###
 
@@ -1320,9 +1637,10 @@ class EtsyShop(Document):
 		and description, and its exact amount becomes the card row, so the Journal Entry reconciles to
 		the cent and the clearing account still moves by the USD amount Etsy recorded.
 
-		Idempotent per ledger entry. Returns ``{"created": [names], "unmatched": [messages]}``.
+		Idempotent per ledger entry. Returns ``{"created": [names], "unmatched": [messages],
+		"unmatched_entries": [(ledger entry, message)]}``.
 		"""
-		result = {"created": [], "unmatched": []}
+		result = {"created": [], "unmatched": [], "unmatched_entries": []}
 		if not (self.bill_payment_account and self.bank_account):
 			return result
 
@@ -1335,12 +1653,12 @@ class EtsyShop(Document):
 
 			amount = abs(ledger_amount(entry))
 			ledger_currency = (entry.currency or erpnext.get_company_currency(self.company)).upper()
-			on_date = getdate(entry.created_timestamp)
+			on_date = ledger_date(entry)
 			label = f"{on_date} {amount:.2f} {ledger_currency} (Etsy bill payment {entry.entry_id})"
 			if not bank_account:
-				result["unmatched"].append(
-					_("{0}: no Bank Account for {1}").format(label, self.bill_payment_account)
-				)
+				reason = _("{0}: no Bank Account for {1}").format(label, self.bill_payment_account)
+				result["unmatched"].append(reason)
+				result["unmatched_entries"].append((entry, reason))
 				continue
 
 			bank_transaction, reason = match_bank_transaction(
@@ -1353,6 +1671,7 @@ class EtsyShop(Document):
 			)
 			if not bank_transaction:
 				result["unmatched"].append(f"{label}: {reason}")
+				result["unmatched_entries"].append((entry, f"{label}: {reason}"))
 				continue
 
 			bt = frappe.db.get_value(
@@ -1362,11 +1681,11 @@ class EtsyShop(Document):
 				# matched by date only: make sure the charge is this bill converted, not another purchase
 				market_rate = flt(get_exchange_rate(ledger_currency, card_currency, on_date))
 				if market_rate and abs(flt(bt.withdrawal) / amount / market_rate - 1) > BILL_RATE_TOLERANCE:
-					result["unmatched"].append(
-						_("{0}: {1} charged {2} {3}, too far from the exchange rate").format(
-							label, bank_transaction, flt(bt.withdrawal, 2), card_currency
-						)
+					reason = _("{0}: {1} charged {2} {3}, too far from the exchange rate").format(
+						label, bank_transaction, flt(bt.withdrawal, 2), card_currency
 					)
+					result["unmatched"].append(reason)
+					result["unmatched_entries"].append((entry, reason))
 					continue
 
 			journal_entry = self.create_bill_payment_journal_entry(
@@ -1478,11 +1797,13 @@ class EtsyShop(Document):
 			# a savepoint, not a rollback: the month's fee and payout entries are not committed yet
 			frappe.db.savepoint("etsy_refund")
 			try:
-				refunded_on = max(
-					(r.created_timestamp for r in receipt.refunds), default=receipt.updated_timestamp
-				).date()
+				tz = site_timezone()
+				refunded_at = max(
+					(local_time(r.created_timestamp, tz) for r in receipt.refunds),
+					default=local_time(receipt.updated_timestamp, tz),
+				)
 				result["created"].append(
-					self.create_refund_credit_note(invoice, missing, refunded_on, receipt)
+					self.create_refund_credit_note(invoice, missing, refunded_at, receipt)
 				)
 			except Exception:
 				frappe.db.rollback(save_point="etsy_refund")
@@ -1527,9 +1848,10 @@ class EtsyShop(Document):
 		)
 		return flt(-sum(flt(g) for g in returns), 2)
 
-	def create_refund_credit_note(self, invoice: str, amount: float, posting_date, receipt) -> str:
+	def create_refund_credit_note(self, invoice: str, amount: float, refunded_at, receipt) -> str:
 		"""
-		A Sales Invoice return of ``amount`` (invoice currency) against ``invoice``.
+		A Sales Invoice return of ``amount`` (invoice currency) against ``invoice``, posted at
+		``refunded_at`` (site clock) but never before the invoice itself (see ``return_posting_timestamp``).
 
 		A refund of the whole invoice keeps the mapped return as it is (items, shipping and taxes). A
 		partial refund is put on one item line (qty -1) without tax or shipping rows, the way Etsy
@@ -1540,8 +1862,15 @@ class EtsyShop(Document):
 		credit_note: Document = make_sales_return(invoice)
 		credit_note.update_outstanding_for_self = 1
 		credit_note.ignore_pricing_rule = 1  # keep the refund amount as given
+		invoice_date, invoice_time = frappe.db.get_value(
+			"Sales Invoice", invoice, ["posting_date", "posting_time"]
+		)
+		posting_date, posting_time = return_posting_timestamp(
+			to_naive(refunded_at), invoice_date, invoice_time
+		)
 		credit_note.set_posting_time = 1
 		credit_note.posting_date = posting_date
+		credit_note.posting_time = posting_time.strftime("%H:%M:%S")
 		credit_note.due_date = posting_date
 		if credit_note.meta.has_field("etsy_order_id"):
 			credit_note.etsy_order_id = None  # unique per sale, not for its return
@@ -1796,10 +2125,28 @@ def run_book_ledger(user, etsy_shop, from_date, to_date=None, fees=1, payouts=1)
 	"""
 	Book one Journal Entry per month in the period. Each month is committed on its own, so a failure
 	part way through keeps the months already booked.
+
+	A shop that books fees per payout first books its fees and payouts per payout, from the end of
+	what is already booked up to today (whatever the selected period); this is also the catch-up
+	after switching to Per Payout. Months before its 'Book fees per payout from' date are still
+	booked monthly.
 	"""
 	shop: EtsyShop = frappe.get_doc("Etsy Shop", etsy_shop)
 	fees, payouts = cint(fees), cint(payouts)
 	months = months_between(from_date, to_date or from_date)
+	per_payout = {"payout_journal_entries": [], "fee_journal_entries": [], "pending_fees": 0}
+	per_payout_failed = False
+	payouts_until = None
+
+	if shop.books_fees_per_payout and (fees or payouts):
+		try:
+			per_payout = shop.book_fees_per_payout(commit=True)
+			frappe.db.commit()
+		except Exception:
+			frappe.db.rollback()
+			frappe.log_error(f"Etsy: Failed to book fees per payout for shop {etsy_shop}")
+			per_payout_failed = True
+		payouts_until = shop.get_fee_covered_to()
 
 	created_fees: list[tuple[str, str]] = []
 	empty_months: list[str] = []
@@ -1818,13 +2165,18 @@ def run_book_ledger(user, etsy_shop, from_date, to_date=None, fees=1, payouts=1)
 
 	for year, month in months:
 		period = shop.fee_period(year, month)
-		existing = shop.get_fee_journal_entry(etsy_shop, year, month) if fees else None
+		month_fees = bool(fees and not shop.books_month_per_payout(year, month))
+		existing = shop.get_fee_journal_entry(etsy_shop, year, month) if month_fees else None
 		if existing:
 			skipped.append((period, existing))
 
 		try:
 			result = shop.book_ledger_month(
-				year, month, fees=bool(fees and not existing), payouts=bool(payouts)
+				year,
+				month,
+				fees=bool(month_fees and not existing),
+				payouts=bool(payouts),
+				payouts_until=payouts_until,
 			)
 			frappe.db.commit()
 		except Exception:
@@ -1833,7 +2185,7 @@ def run_book_ledger(user, etsy_shop, from_date, to_date=None, fees=1, payouts=1)
 			failed.append(period)
 			continue
 
-		if fees and not existing:
+		if month_fees and not existing:
 			if result["fee_journal_entry"]:
 				created_fees.append((period, result["fee_journal_entry"]))
 			elif not month_is_finished(year, month):
@@ -1848,6 +2200,9 @@ def run_book_ledger(user, etsy_shop, from_date, to_date=None, fees=1, payouts=1)
 		extra["reconciled"].extend(result["reconciled"])
 		extra["unmatched"].extend(result["unmatched"])
 
+	payout_entries = per_payout["payout_journal_entries"] + payout_entries
+	if per_payout_failed:
+		failed.insert(0, _("fees per payout"))
 	frappe.publish_realtime(
 		"msgprint",
 		{
@@ -1859,8 +2214,10 @@ def run_book_ledger(user, etsy_shop, from_date, to_date=None, fees=1, payouts=1)
 				skipped,
 				payout_entries,
 				failed,
-				payouts,
+				payouts or shop.books_fees_per_payout,
 				unfinished=unfinished,
+				per_payout_fee_entries=per_payout["fee_journal_entries"],
+				pending_fees=per_payout["pending_fees"] if shop.books_fees_per_payout else 0,
 				**extra,
 			),
 			"indicator": "red" if failed else ("orange" if skipped or extra["unmatched"] else "green"),
@@ -1919,6 +2276,8 @@ def book_ledger_summary(
 	refund_credit_notes=(),
 	refund_payment_entries=(),
 	closed_sales_orders=(),
+	per_payout_fee_entries=(),
+	pending_fees=0,
 ) -> str:
 	"""Readable result of a (possibly multi month) ledger booking."""
 
@@ -1956,6 +2315,18 @@ def book_ledger_summary(
 		)
 	elif payouts and not failed:
 		lines.append(_("No new Etsy payouts found."))
+	if per_payout_fee_entries:
+		lines.append(
+			_("{0} fee Journal Entries booked per payout: {1}").format(
+				len(per_payout_fee_entries), entry_links([(None, n) for n in per_payout_fee_entries])
+			)
+		)
+	if pending_fees:
+		lines.append(
+			_("{0} fee entries after the last payout wait for the next payout or the month end.").format(
+				pending_fees
+			)
+		)
 	if bill_payment_entries:
 		lines.append(
 			_("{0} card bill payment Journal Entries created: {1}").format(

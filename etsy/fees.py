@@ -6,14 +6,15 @@ The Frappe-specific part (building the Journal Entry) lives in ``etsy_shop.py``.
 
 Etsy's ledger (``getShopPaymentAccountLedgerEntries``) contains every movement on the
 seller's payment account: sales, refunds, deposits (payouts) and all the fees Etsy charges.
-Only the fee-like entries are relevant for the monthly expense Journal Entry.
+Only the fee-like entries are relevant for the fee Journal Entries (one per month, or one per payout
+window, see ``plan_fee_settlements``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, time, timedelta, tzinfo
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -72,7 +73,9 @@ LEDGER_TYPE_RULES: tuple[tuple[str, str], ...] = (
 	("disburse", TRANSFER),  # DISBURSE2 / disbursement - booked separately as payouts
 	("payout", TRANSFER),
 	("deposit", TRANSFER),
-	("recoupment", TRANSFER),  # Etsy charging the card on file for a negative balance
+	# Etsy charging the card on file for a negative balance or a refund: the live token is "RECOUP",
+	# older shops and the docs say "recoupment" (this substring matches both)
+	("recoup", TRANSFER),
 	("reversal", TRANSFER),
 	("payment", TRANSFER),
 	("sale", TRANSFER),
@@ -209,9 +212,10 @@ def is_payout(entry: LedgerLike | LedgerEntry) -> bool:
 
 # When the Etsy balance turns negative Etsy charges the card on file to settle it. The live API
 # returns the token ``billing_payment`` (a positive amount: money into the Etsy balance); older
-# shops and the docs also call it a bill payment or recoupment.
-BILL_PAYMENT_PATTERNS = ("billing_payment", "bill_payment", "recoupment")
-BILL_PAYMENT_DESCRIPTION_PREFIXES = ("billing payment", "bill payment", "recoupment")
+# shops and the docs also call it a bill payment or recoupment. A card charge that funds a buyer
+# refund (or covers a negative balance) arrives as ``RECOUP``.
+BILL_PAYMENT_PATTERNS = ("billing_payment", "bill_payment", "recoup")
+BILL_PAYMENT_DESCRIPTION_PREFIXES = ("billing payment", "bill payment", "recoup")
 
 
 def is_bill_payment(entry: LedgerLike | LedgerEntry) -> bool:
@@ -302,6 +306,37 @@ def missing_refund_credit(refund_shares: list[float], credited: float, tolerance
 	"""
 	missing = round(sum(refund_shares) - (credited or 0.0), 2)
 	return missing if missing > tolerance else 0.0
+
+
+def return_posting_timestamp(
+	refunded_at: datetime, invoice_date: date | str, invoice_time: time | timedelta | str | None
+) -> tuple[date, time]:
+	"""
+	Posting date and time of a credit note for a refund at ``refunded_at`` (site clock).
+
+	ERPNext requires a return to be posted after the invoice it returns. A refund on the invoice's
+	day (or an invoice dated a little later, e.g. one dated by UTC) would otherwise fail with
+	"Posting timestamp must be after ...". Such a refund is posted one second after the invoice,
+	or at 23:59:59 of the invoice's day when that second would pass midnight.
+	"""
+	if isinstance(invoice_date, str):
+		invoice_date = date.fromisoformat(invoice_date)
+	if isinstance(invoice_date, datetime):
+		invoice_date = invoice_date.date()
+	if isinstance(invoice_time, timedelta):  # how the database returns a Time field
+		seconds = int(invoice_time.total_seconds()) % 86400
+		invoice_time = time(seconds // 3600, seconds % 3600 // 60, seconds % 60)
+	elif isinstance(invoice_time, str):
+		invoice_time = time.fromisoformat(invoice_time.split(".")[0])
+	invoice_at = datetime.combine(invoice_date, (invoice_time or time.min).replace(microsecond=0))
+
+	refunded_at = to_naive(refunded_at)
+	if refunded_at > invoice_at:
+		return refunded_at.date(), refunded_at.time()
+	after = invoice_at + timedelta(seconds=1)
+	if after.date() != invoice_date:
+		return invoice_date, time(23, 59, 59)
+	return after.date(), after.time()
 
 
 ### Bank transaction matching
@@ -621,3 +656,280 @@ def build_journal_rows(
 			)
 
 	return result
+
+
+### Fees booked per payout
+
+# How the fees reach the books when a shop books them per payout (Etsy Shop > Fee Booking):
+# every payout, card bill payment and month end closes a "window" of the ledger, and the fees
+# inside that window are booked together. See plan_fee_settlements.
+SETTLEMENT_PAYOUT = "payout"
+SETTLEMENT_BILL_PAYMENT = "bill_payment"
+SETTLEMENT_MONTH_END = "month_end"
+
+# ledger types of buyer payments landing on the Etsy balance; used for the remark only
+SALES_LEDGER_TYPES = ("payment_gross", "payment", "sale", "sales")
+
+# shown in remarks so the reader knows what the marketing bucket holds
+CATEGORY_DISPLAY_LABELS = {CATEGORY_MARKETING: "Marketing (Etsy Ads / Offsite Ads)"}
+
+
+class TimedLedgerLike(LedgerLike, Protocol):
+	"""A ledger entry with the time fields the settlement planner needs."""
+
+	created_timestamp: datetime
+	sequence_number: int
+
+
+def to_naive(value: datetime | date | str) -> datetime:
+	"""
+	A naive datetime without microseconds, for values already on the site clock (Frappe stores
+	Datetime fields naive in the System Settings time zone). For ledger timestamps use ``local_time``.
+	An aware value is converted to the process local time.
+	"""
+	if isinstance(value, str):
+		value = datetime.fromisoformat(value)
+	if not isinstance(value, datetime):
+		value = datetime.combine(value, time.min)
+	if value.tzinfo is not None:
+		value = value.astimezone().replace(tzinfo=None)
+	return value.replace(microsecond=0)
+
+
+def local_time(value: datetime | date | str, tz: tzinfo | None = None) -> datetime:
+	"""
+	A ledger timestamp as a naive datetime on the clock of ``tz`` (the site's System Settings time
+	zone), so dates and month boundaries match the books.
+
+	``LedgerEntry`` builds ``created_timestamp`` with ``datetime.fromtimestamp``, i.e. naive in the
+	time zone of the server process, which in the Frappe container is UTC and not the site time zone.
+	A naive value is therefore read as process local time, an aware value is converted as is. Without
+	``tz`` the value is only made naive (see ``to_naive``).
+	"""
+	if tz is None:
+		return to_naive(value)
+	if isinstance(value, str):
+		value = datetime.fromisoformat(value)
+	if not isinstance(value, datetime):
+		value = datetime.combine(value, time.min)
+	if value.tzinfo is None:
+		value = value.astimezone()  # naive = process local time
+	return value.astimezone(tz).replace(tzinfo=None, microsecond=0)
+
+
+def month_end(year: int, month: int) -> datetime:
+	"""The last second of a month (ledger timestamps are whole seconds)."""
+	first_of_next = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+	return datetime.combine(first_of_next, time.min) - timedelta(seconds=1)
+
+
+def ledger_request_bounds(from_date: date, to_date: date, tz: tzinfo) -> tuple[int, int]:
+	"""
+	Epoch seconds of 00:00:00 on ``from_date`` and 23:59:59 on ``to_date`` on the clock of ``tz``
+	(the site time zone), for ``min_created`` / ``max_created`` of a ledger request. ``tz`` must be a
+	``zoneinfo.ZoneInfo`` (or any tzinfo that works with ``replace``, which pytz zones do not).
+	"""
+	start = datetime.combine(from_date, time.min).replace(tzinfo=tz)
+	end = datetime.combine(to_date, time(23, 59, 59)).replace(tzinfo=tz)
+	return int(start.timestamp()), int(end.timestamp())
+
+
+def fee_coverage_start(
+	fee_window_ends: list[datetime | str | None],
+	monthly_fee_periods: list[str | None],
+	booking_from: date | str | None,
+) -> datetime | None:
+	"""
+	The end of the part of the ledger whose fees are already booked (inclusive): the per payout path
+	books only entries created strictly after it. It is the latest of
+
+	- the end of every fee window already booked per payout (Journal Entry ``etsy_fee_to``),
+	- the last second of every month that has a monthly fee Journal Entry (``etsy_fee_period``), so
+	  a month booked monthly is never booked again per payout,
+	- one second before the first day of per payout booking (``fee_booking_from``).
+
+	Returns ``None`` when none of them is known.
+	"""
+	candidates = [to_naive(value) for value in fee_window_ends if value]
+	for period in monthly_fee_periods:
+		if period:
+			year, month = (int(part) for part in str(period).split("-")[:2])
+			candidates.append(month_end(year, month))
+	if booking_from:
+		start = date.fromisoformat(booking_from) if isinstance(booking_from, str) else booking_from
+		if isinstance(start, datetime):
+			start = start.date()
+		candidates.append(datetime.combine(start, time.min) - timedelta(seconds=1))
+	return max(candidates) if candidates else None
+
+
+@dataclass
+class FeeSettlement:
+	"""
+	One booking of the per payout path: the fees of the ledger window ``(window_from, window_to]``.
+
+	``kind`` is ``"payout"`` (``settlement`` is the payout entry), ``"bill_payment"`` (the card charge
+	that settled a negative balance) or ``"month_end"`` (no settlement entry: the fees of a month
+	that ended before the next payout).
+	"""
+
+	kind: str
+	settlement: TimedLedgerLike | None
+	fees: list[TimedLedgerLike]
+	window_from: datetime  # exclusive
+	window_to: datetime  # inclusive
+	entries: list[TimedLedgerLike] = field(default_factory=list)  # every entry in the window
+
+	@property
+	def buckets(self) -> list[FeeBucket]:
+		return aggregate_fees(self.fees)
+
+	@property
+	def fee_total(self) -> float:
+		"""Net fees in ledger currency units (negative = charges)."""
+		return round(sum(bucket.total for bucket in self.buckets), 2)
+
+
+def is_sale(entry: LedgerLike | LedgerEntry) -> bool:
+	"""A buyer payment landing on the Etsy balance (``PAYMENT_GROSS``); for remarks only."""
+	ledger_type = _normalise(entry.ledger_type)
+	return bool(entry.amount) and entry.amount > 0 and ledger_type in SALES_LEDGER_TYPES
+
+
+def plan_fee_settlements(
+	entries: list[TimedLedgerLike], covered_to: datetime, now: datetime, tz: tzinfo | None = None
+) -> list[FeeSettlement]:
+	"""
+	Split the ledger after ``covered_to`` into the fee bookings of the per payout path, oldest first.
+
+	Entries are walked in ledger order (time, then ``sequence_number``). Fee entries are collected
+	until a settlement closes the window:
+
+	- a payout: always emitted, even without fees, because the payout itself must be booked;
+	- a card bill payment: emitted only when fees were collected;
+	- a month end: fees are never booked into a later month than they happened in, so the fees of a
+	  month are emitted on their own before the first entry of a later month, and at the end of the
+	  walk once their month is over (month end before ``now``). Fees of the running month stay
+	  pending and are not emitted.
+
+	A settlement closes its window at the end of its own second: entries with the same timestamp
+	as the settlement but a higher sequence number belong to it. Otherwise such an entry would sit
+	at ``window_to`` (= the next ``covered_to``) and be skipped on the next run.
+
+	``covered_to`` and ``now`` are naive datetimes in the site time zone (as Frappe stores them); the
+	entries' timestamps are converted to ``tz`` with ``local_time`` before any comparison, so the
+	month end cut-off follows the site's calendar.
+
+	Invariant: the windows are contiguous, start at ``covered_to`` and each fee entry after
+	``covered_to`` is in exactly one emitted window or still pending (after the last window_to).
+	"""
+	covered_to, now = to_naive(covered_to), to_naive(now)
+
+	seen: set = set()
+	todo = []
+	for entry in entries:
+		if entry.entry_id in seen or local_time(entry.created_timestamp, tz) <= covered_to:
+			continue
+		seen.add(entry.entry_id)
+		todo.append(entry)
+	todo.sort(
+		key=lambda e: (local_time(e.created_timestamp, tz), getattr(e, "sequence_number", 0) or 0, e.entry_id)
+	)
+
+	plan: list[FeeSettlement] = []
+	window_from = covered_to
+	fees: list = []
+	window: list = []
+	fee_month: tuple[int, int] | None = None
+	pending: tuple[str, TimedLedgerLike, datetime] | None = None  # settlement waiting for its second to end
+
+	def close(kind: str, settlement, window_to: datetime):
+		nonlocal window_from, fees, window, fee_month
+		plan.append(FeeSettlement(kind, settlement, fees, window_from, window_to, window))
+		window_from, fees, window, fee_month = window_to, [], [], None
+
+	def close_pending():
+		nonlocal pending
+		kind, settlement, at = pending
+		pending = None
+		if kind == SETTLEMENT_PAYOUT or fees:
+			close(kind, settlement, at)
+		# a bill payment without fees closes nothing: its entry stays in the window as information
+
+	for entry in todo:
+		at = local_time(entry.created_timestamp, tz)
+		if pending and at > pending[2]:
+			close_pending()
+		if fees and (at.year, at.month) > fee_month:
+			close(SETTLEMENT_MONTH_END, None, month_end(*fee_month))
+
+		window.append(entry)
+		kind = (
+			SETTLEMENT_PAYOUT
+			if is_payout(entry)
+			else SETTLEMENT_BILL_PAYMENT
+			if is_bill_payment(entry)
+			else None
+		)
+		if kind:
+			if pending:  # two settlements in the same second: the earlier one takes what came before
+				close_pending()
+			pending = (kind, entry, at)
+		elif classify_ledger_entry(entry) is not None:
+			fees.append(entry)
+			fee_month = fee_month or (at.year, at.month)
+
+	if pending:
+		close_pending()
+	if fees and month_end(*fee_month) < now:
+		close(SETTLEMENT_MONTH_END, None, month_end(*fee_month))
+
+	return plan
+
+
+def bucket_display_label(bucket: FeeBucket) -> str:
+	category = CATEGORY_DISPLAY_LABELS.get(bucket.classification.category, bucket.classification.category)
+	return f"Tax on {category}" if bucket.classification.is_tax else category
+
+
+@dataclass(frozen=True)
+class WindowSummary:
+	sales: float  # buyer payments in the window, information only (booked by the Sales Invoices)
+	buckets: list[FeeBucket]
+	fee_total: float  # negative = charges
+
+
+def summarise_window(entries: list[LedgerLike] | list[LedgerEntry]) -> WindowSummary:
+	"""Fees by bucket and the sales total of a ledger window, for the Journal Entry remark."""
+	buckets = aggregate_fees(entries)
+	return WindowSummary(
+		sales=round(sum(ledger_amount(e) for e in entries if is_sale(e)), 2),
+		buckets=buckets,
+		fee_total=round(sum(bucket.total for bucket in buckets), 2),
+	)
+
+
+def count_by_ledger_type(entries: list[LedgerLike] | list[LedgerEntry]) -> dict[str, int]:
+	"""How many ledger entries of each type, for diagnostics (no amounts)."""
+	counts: dict[str, int] = {}
+	for entry in entries:
+		key = _normalise(entry.ledger_type) or "(none)"
+		counts[key] = counts.get(key, 0) + 1
+	return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def format_settlement_remark(settlement: FeeSettlement, currency: str, heading: str) -> str:
+	"""User remark of a per payout Journal Entry: payout, sales (info), each fee bucket, the window."""
+	summary = summarise_window(settlement.entries)
+	lines = [heading]
+	if settlement.kind == SETTLEMENT_PAYOUT and settlement.settlement is not None:
+		lines.append(f"Payout: {abs(ledger_amount(settlement.settlement)):.2f} {currency}")
+	elif settlement.kind == SETTLEMENT_BILL_PAYMENT and settlement.settlement is not None:
+		lines.append(f"Billed to card: {abs(ledger_amount(settlement.settlement)):.2f} {currency}")
+	lines.append(f"Sales in this period (information only): {summary.sales:.2f} {currency}")
+	lines.extend(
+		f"{bucket_display_label(bucket)}: {bucket.total:.2f} {currency}" for bucket in summary.buckets
+	)
+	lines.append(f"Total fees: {summary.fee_total:.2f} {currency}")
+	lines.append(f"Ledger entries after {settlement.window_from} up to {settlement.window_to}")
+	return "\n".join(lines)

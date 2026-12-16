@@ -161,10 +161,10 @@ Loops through all Etsy Shops with status = "Connected", calls `import_listings()
 #### Fee Journal Entry Job
 
 - **Function**: `etsy.api.synchronise_fees`
-- **Frequency**: Monthly, based on "Day of Month" (1-28) at 03:00 server time
-- **Cron Example**: `0 3 1 * *` (1st of every month)
+- **Frequency**: Monthly, based on "Day of Month" (1-28) at 05:00 server time (clear of nightly deploys at 03:00)
+- **Cron Example**: `0 5 1 * *` (1st of every month)
 
-Loops through all Etsy Shops with status = "Connected" and a configured "Etsy Fees Expense Account" or "Payout Account", calls `book_ledger_month()` for the previous month on each (fee Journal Entry plus payout Bank Entries), and logs errors per shop without stopping the entire job. Months that already have a fee Journal Entry, and payouts that are already booked, are skipped.
+Loops through all Etsy Shops with status = "Connected" and a configured "Etsy Fees Expense Account" or "Payout Account", calls `book_ledger_month()` for every finished month of the last three that has no fee Journal Entry yet (fee Journal Entry, plus payout Bank Entries for the previous month), and logs errors per shop without stopping the entire job. Months that already have a fee Journal Entry, and payouts that are already booked, are skipped. Months a shop books per payout are left to the payout job. A finished month that still has no fee Journal Entry, and a shop skipped because it is not connected, are reported in the Error Log.
 
 #### Payout Job
 
@@ -172,7 +172,7 @@ Loops through all Etsy Shops with status = "Connected" and a configured "Etsy Fe
 - **Frequency**: Based on "Payouts > Sync Interval" (1-30 days) at 04:00 server time
 - **Cron Example**: `0 4 */1 * *` (daily)
 
-Loops through all Etsy Shops with status = "Connected" and a configured "Payout Account", downloads the last 35 days of the payment account ledger and books every payout that has no Journal Entry yet.
+Loops through all Etsy Shops with status = "Connected" and a configured "Payout Account", downloads the last 35 days of the payment account ledger and books every payout that has no Journal Entry yet. For shops with **Fee Booking** = `Per Payout` it calls `book_fees_per_payout()` instead, which books each payout together with the fees since the previous one (and catches up from where it last stopped). Card charges that still have no matching card transaction after the bank match window are reported once in the Error Log.
 
 ![Scheduled Job Type](../images/features-scheduled-job-type.png)
 

@@ -50,6 +50,8 @@
   "other_expense_account",
   "fee_tax_account",
   "fee_journal_entry_submit",
+  "fee_booking",
+  "fee_booking_from",
   "payout_section",
   "payout_account",
   "column_break_payout",
@@ -409,6 +411,22 @@
    "label": "Submit Journal Entry automatically"
   },
   {
+   "default": "Monthly",
+   "description": "Monthly: one fee Journal Entry per month. Per Payout: the fees since the previous payout are booked with each Etsy payout (and with each card bill payment), and fees still open at a month end are booked on that month's last day.",
+   "fieldname": "fee_booking",
+   "fieldtype": "Select",
+   "label": "Fee Booking",
+   "options": "Monthly\nPer Payout"
+  },
+  {
+   "depends_on": "eval:doc.fee_booking=='Per Payout'",
+   "description": "First day of a month. Earlier months keep their monthly fee Journal Entry; a month that already has one is never booked again.",
+   "fieldname": "fee_booking_from",
+   "fieldtype": "Date",
+   "label": "Book fees per payout from",
+   "mandatory_depends_on": "eval:doc.fee_booking=='Per Payout'"
+  },
+  {
    "fieldname": "payout_section",
    "fieldtype": "Section Break",
    "label": "Payouts"
@@ -469,7 +487,7 @@
  ],
  "grid_page_length": 50,
  "links": [],
- "modified": "2026-11-27 17:00:00.000000",
+ "modified": "2026-12-16 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Etsy",
  "name": "Etsy Shop",

@@ -207,9 +207,13 @@ frappe.ui.form.on("Etsy Shop", {
 									fieldtype: "Check",
 									default: frm.doc.fees_expense_account ? 1 : 0,
 									read_only: frm.doc.fees_expense_account ? 0 : 1,
-									description: __(
-										"One Journal Entry per shop and month with all Etsy fees."
-									),
+									description:
+										frm.doc.fee_booking === "Per Payout"
+											? __(
+													"Per Payout: books the fees with each payout, card bill payment or month end, from the last booked entry up to today (whatever the months above). Months before {0} stay monthly.",
+													[frappe.datetime.str_to_user(frm.doc.fee_booking_from)]
+											  )
+											: __("One Journal Entry per shop and month with all Etsy fees."),
 								},
 								{
 									label: __("Book Payouts"),
